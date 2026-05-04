@@ -1,0 +1,499 @@
+---
+title: "Library Batch Generator — v2"
+subtitle: "Stratified, Weight-Aware Batch Assignment for Sequencing Cohorts"
+author: ""
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    theme: flatly
+    highlight: tango
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, comment = "#>")
+```
+
+---
+
+# Configuration  ← **Edit this section for each new trial**
+
+All study-specific settings live here. Nothing else in the script needs to change.
+
+```{r config}
+library(tidyverse)
+library(readxl)
+library(writexl)
+library(patchwork)
+
+# ── Reproducibility ─────────────────────────────────────────────────────────
+# See Part 2 of this document for a full explanation of set.seed().
+SEED <- 330   # Change per trial; record this value in your study methods
+
+# ── File paths ───────────────────────────────────────────────────────────────
+# Replace with your actual file paths.
+# Tip: use here::here("data", "my_file.xlsx") for project-relative paths.
+#
+# sample_manifest : one row per SAMPLE  — must include PATIENT_ID_COL + SAMPLE_ID_COL
+# patient_table   : one row per PATIENT — must include PATIENT_ID_COL + covariate cols
+PATH_SAMPLES   <- "demo_sample_manifest.xlsx"
+PATH_PATIENTS  <- "demo_patient_table.xlsx"
+PATH_OUT_CHECK <- "batch_assignments_CHECK.xlsx"   # draft for manual review
+PATH_OUT_FINAL <- "sample_manifest_BATCHED.xlsx"   # final deliverable
+
+# ── Column name mapping ──────────────────────────────────────────────────────
+# Set these to match the exact column headers in your input files.
+PATIENT_ID_COL <- "Subject_ID"    # Exists in BOTH files
+SAMPLE_ID_COL  <- "Sample_ID"     # In sample_manifest only
+STAGE_COL      <- "stage"         # Disease stage column; lives in sample_manifest
+
+# ── Covariates to balance across batches ─────────────────────────────────────
+# Must exist in patient_table. Add or remove to match your trial design.
+COVARIATE_COLS <- c("institution", "status", "sex")
+AGE_COL        <- "age_diagnosis"  # Continuous; binned into decades. Set NULL to skip.
+
+# ── Batch capacity ───────────────────────────────────────────────────────────
+BATCH_SIZE <- 11   # Maximum library preparations per sequencing batch
+
+# ────────────────────────────────────────────────────────────────────────────
+set.seed(SEED)
+cat("Seed:", SEED, "| R:", R.version$version.string, "\n")
+```
+
+---
+
+# Demo Data  ← **Remove this section when using real data**
+
+This section builds two synthetic input files that match the column layout
+above and writes them to disk, so the pipeline below reads them exactly as it
+would with real study files. Delete or comment out this entire section once
+you have actual data.
+
+## Input table specifications
+
+| File | One row per | Columns |
+|---|---|---|
+| `sample_manifest` | **Sample** (library prep) | `Subject_ID`, `Sample_ID`, `timepoint`, `stage` |
+| `patient_table` | **Patient** | `Subject_ID`, `institution`, `status`, `age_diagnosis`, `sex` |
+
+> Patients with multiple samples (e.g., baseline + on-treatment biopsies) appear
+> on multiple rows in the sample manifest but only **one row** in the patient table.
+> The algorithm keeps all samples from a single patient in the same batch.
+
+## Patient table — 48 patients across 3 institutions
+
+```{r demo-patient-table}
+set.seed(SEED)
+pt_ids <- paste0("PT-", sprintf("%03d", 1:48))
+
+demo_patient_table <- tibble(
+  Subject_ID    = pt_ids,
+  institution   = sample(                          # unequal enrolment by site
+                    c("JHMI", "MGH", "MSKCC"),
+                    size = 48, replace = TRUE,
+                    prob = c(0.45, 0.30, 0.25)
+                  ),
+  status        = sample(
+                    c("Treatment-naive", "Relapsed"),
+                    size = 48, replace = TRUE,
+                    prob = c(0.60, 0.40)
+                  ),
+  age_diagnosis = sample(45:78, size = 48, replace = TRUE),
+  sex           = sample(
+                    c("M", "F"),
+                    size = 48, replace = TRUE,
+                    prob = c(0.58, 0.42)
+                  )
+)
+
+demo_patient_table
+```
+
+```{r demo-patient-summary, echo=FALSE}
+cat("── Patient Table Summary ────────────────────────\n")
+cat("Total patients:", nrow(demo_patient_table), "\n\n")
+cat("Institution:\n"); print(table(demo_patient_table$institution))
+cat("\nStatus:\n");    print(table(demo_patient_table$status))
+cat("\nSex:\n");       print(table(demo_patient_table$sex))
+cat("\nAge at diagnosis — mean:", round(mean(demo_patient_table$age_diagnosis), 1),
+    "| range:", paste(range(demo_patient_table$age_diagnosis), collapse = "–"), "\n")
+```
+
+## Sample manifest — 60 library preps (12 patients with paired timepoints)
+
+```{r demo-sample-manifest}
+# 12 patients have 2 samples each (Baseline + On-treatment)
+# Remaining 36 patients have 1 sample each  →  36 + 24 = 60 total lib preps
+set.seed(SEED + 1)   # separate seed so sample count changes don't shift patient draws
+
+multi_sample_pts <- sample(pt_ids, size = 12)
+
+demo_sample_manifest <- bind_rows(
+  tibble(Subject_ID = setdiff(pt_ids, multi_sample_pts), timepoint = "Baseline"),
+  tibble(Subject_ID = rep(multi_sample_pts, each = 2),
+         timepoint  = rep(c("Baseline", "On-treatment"), times = 12))
+) %>%
+  arrange(Subject_ID, timepoint) %>%
+  mutate(
+    Sample_ID = paste0("LIB-", sprintf("%04d", row_number())),
+    stage     = sample(c("Extensive", "Limited"),
+                       size = n(), replace = TRUE, prob = c(0.68, 0.32))
+  ) %>%
+  select(Subject_ID, Sample_ID, timepoint, stage)
+
+demo_sample_manifest
+```
+
+```{r demo-sample-summary, echo=FALSE}
+cat("── Sample Manifest Summary ──────────────────────\n")
+cat("Total library preps:", nrow(demo_sample_manifest), "\n")
+cat("Unique patients:    ", n_distinct(demo_sample_manifest$Subject_ID), "\n\n")
+cat("Samples per patient:\n"); print(table(table(demo_sample_manifest$Subject_ID)))
+cat("\nStage:\n");     print(table(demo_sample_manifest$stage))
+cat("\nTimepoint:\n"); print(table(demo_sample_manifest$timepoint))
+cat("\nBatches needed (BATCH_SIZE =", BATCH_SIZE, "):",
+    ceiling(nrow(demo_sample_manifest) / BATCH_SIZE), "\n")
+cat("Last batch size:", nrow(demo_sample_manifest) %% BATCH_SIZE, "library preps\n")
+```
+
+```{r demo-write-files}
+# Write to disk so the pipeline below reads them like real files
+write_xlsx(demo_patient_table,   PATH_PATIENTS)
+write_xlsx(demo_sample_manifest, PATH_SAMPLES)
+cat("Demo files written:\n •", PATH_PATIENTS, "\n •", PATH_SAMPLES, "\n")
+```
+
+---
+
+# Data Preparation
+
+## Load Sample Manifest
+
+```{r load-samples}
+# One row per sample. weight = number of samples this patient contributes,
+# so multi-sample donors consume proportionally more capacity in their batch.
+all_samples <- read_xlsx(PATH_SAMPLES) %>%
+  group_by(.data[[PATIENT_ID_COL]]) %>%
+  mutate(weight = n()) %>%
+  ungroup()
+
+# One row per patient for the assignment algorithm
+samples <- all_samples %>%
+  distinct(.data[[PATIENT_ID_COL]], .keep_all = TRUE)
+
+cat("Library preps:", nrow(all_samples), "| Patients:", nrow(samples), "\n")
+cat("Weight distribution (samples per patient):\n")
+print(table(samples$weight))
+```
+
+## Load Patient Table and Merge
+
+```{r load-patients}
+select_cols <- c(PATIENT_ID_COL, COVARIATE_COLS, if (!is.null(AGE_COL)) AGE_COL)
+
+pt_data <- read_excel(PATH_PATIENTS) %>%
+  select(all_of(select_cols))
+# NOTE: stage is NOT joined here. It already lives in `samples` (from the sample
+# manifest). Pulling it into pt_data too would create stage.x / stage.y collisions
+# in build-strata, breaking all_of("stage"). It merges cleanly in the next step.
+
+cat("Patient table:", nrow(pt_data), "rows ×", ncol(pt_data), "cols\n")
+```
+
+## Build Batching Column
+
+```{r build-strata}
+# Bin continuous age into decades (e.g., age 63 → bin 6 = "60s"); skip if AGE_COL is NULL
+if (!is.null(AGE_COL)) {
+  pt_data     <- pt_data %>% mutate(age_bin = as.integer(.data[[AGE_COL]] / 10))
+  strata_cols <- c(COVARIATE_COLS, "stage", "age_bin")
+} else {
+  strata_cols <- c(COVARIATE_COLS, "stage")
+}
+
+# Composite strata key: one string per unique covariate combination
+# e.g., "JHMI_Treatment-naive_Extensive_6_M"
+# keep_cols: always include ID, Sample ID, weight, and strata columns.
+# Also retain the raw AGE_COL (e.g. age_diagnosis) alongside age_bin so the
+# QC boxplot can display actual ages rather than the binned decade integer.
+keep_cols <- c(PATIENT_ID_COL, SAMPLE_ID_COL, "weight", strata_cols,
+               if (!is.null(AGE_COL)) AGE_COL)
+
+df <- samples %>%
+  inner_join(pt_data, by = PATIENT_ID_COL) %>%
+  select(all_of(keep_cols)) %>%
+  mutate(
+    batching_column = do.call(paste, c(across(all_of(strata_cols)), list(sep = "_")))
+  )
+
+# Shuffle row order (seeded → reproducible)
+df <- df[sample(nrow(df)), ]
+
+num_samples <- nrow(all_samples)
+cat("Unique strata:", n_distinct(df$batching_column),
+    "| Batches needed:", ceiling(num_samples / BATCH_SIZE), "\n\n")
+
+df %>%
+  count(batching_column, name = "n_patients") %>%
+  arrange(desc(n_patients))
+```
+
+---
+
+# Batch Assignment
+
+```{r assign-batches}
+# ── Capacity vector ──────────────────────────────────────────────────────────
+n          <- nrow(df)
+partitions <- integer(n)
+remainder  <- num_samples %% BATCH_SIZE
+
+if (remainder == 0) {
+  part_sizes <- rep(BATCH_SIZE, num_samples / BATCH_SIZE)
+} else {
+  part_sizes <- rep(BATCH_SIZE, ceiling(num_samples / BATCH_SIZE))
+  part_sizes[length(part_sizes)] <- remainder
+}
+
+cat("Batch capacities initialised:", paste(part_sizes, collapse = " | "), "\n\n")
+
+# ── Safe single-draw helper ──────────────────────────────────────────────────
+# R gotcha: sample(x, 1) when x has length 1 samples from 1:x, NOT from x.
+# Example: sample(c(3), 1) returns 1, 2, or 3 — not always 3.
+# This silently assigns patients to wrong batches, causing capacity overflow.
+# Fix: index by position inside the vector, not by value directly.
+safe_pick <- function(x) if (length(x) == 1L) x else x[sample(length(x), 1L)]
+
+# ── Stratified greedy bin-packing ────────────────────────────────────────────
+strata  <- split(seq_len(n), df[["batching_column"]])
+skipped <- character(0)
+
+for (group in strata) {
+  group <- sample(as.list(group))     # randomise order within stratum
+  for (idx in group) {
+    x         <- df$weight[idx]
+    has_space <- which(part_sizes >= x)
+
+    if (length(has_space) == 0) {
+      skipped <- c(skipped, df[[PATIENT_ID_COL]][idx])
+      next
+    }
+
+    chosen             <- safe_pick(has_space)   # overflow-safe batch selection
+    partitions[idx]    <- chosen
+    part_sizes[chosen] <- part_sizes[chosen] - x
+  }
+}
+
+df$partition <- partitions
+
+cat("Assigned:", sum(df$partition != 0),
+    "| Unassigned:", length(skipped), "\n")
+if (length(skipped) > 0) {
+  cat("⚠ Patients needing manual placement:\n",
+      paste(" •", skipped, collapse = "\n"), "\n")
+}
+```
+
+---
+
+# Quality Control
+
+## Batch Size Check
+
+```{r qc-sizes}
+batch_summary <- df %>%
+  filter(partition != 0) %>%
+  group_by(Batch = factor(partition)) %>%
+  summarise(Patients = n(), LibPreps = sum(weight), .groups = "drop") %>%
+  mutate(Status = if_else(LibPreps <= BATCH_SIZE, "✓ OK", "❌ OVER"))
+
+if (any(batch_summary$Status != "✓ OK")) stop("Batch(es) exceed capacity — review.")
+cat("All", nrow(batch_summary), "batches within capacity (max", BATCH_SIZE, ")\n\n")
+print(batch_summary)
+```
+
+## Covariate Balance
+
+```{r qc-balance, fig.width=12, fig.height=4, fig.cap="Covariate proportions per batch — aim for uniform distribution"}
+if (!requireNamespace("patchwork", quietly = TRUE)) stop("Install patchwork: install.packages('patchwork')")
+library(patchwork)
+
+assigned <- df %>%
+  filter(partition != 0) %>%
+  mutate(Batch = factor(partition))
+
+# One stacked-proportion bar per categorical covariate + stage
+cat_plots <- lapply(c(COVARIATE_COLS, "stage"), function(col) {
+  ggplot(assigned, aes(x = Batch, fill = .data[[col]])) +
+    geom_bar(position = "fill") +
+    scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+    scale_fill_brewer(palette = "Set2") +
+    labs(title = col, x = "Batch", y = NULL, fill = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(plot.title    = element_text(face = "bold"),
+          legend.key.size = unit(0.35, "cm"))
+})
+
+# Age boxplot — only built when AGE_COL is not NULL
+all_plots <- if (!is.null(AGE_COL)) {
+  age_plot <- ggplot(assigned, aes(x = Batch, y = .data[[AGE_COL]], fill = Batch)) +
+    geom_boxplot(alpha = 0.65, outlier.shape = 21, show.legend = FALSE) +
+    scale_fill_viridis_d(option = "plasma") +
+    labs(title = AGE_COL, x = "Batch", y = "Age") +
+    theme_minimal(base_size = 11) +
+    theme(plot.title = element_text(face = "bold"))
+  c(cat_plots, list(age_plot))
+} else {
+  cat_plots
+}
+
+wrap_plots(all_plots, nrow = 1) +
+  plot_annotation(
+    title    = "Batch Covariate Balance QC",
+    subtitle = paste(length(unique(assigned$Batch)), "batches | Seed:", SEED),
+    theme    = theme(plot.title = element_text(face = "bold", size = 13))
+  )
+```
+
+```{r qc-numeric, echo=FALSE}
+cat("── Per-Batch Covariate Breakdown ──────────────────────────────────\n\n")
+for (col in c(COVARIATE_COLS, "stage")) {
+  cat("▸", col, "\n")
+  tbl <- assigned %>%
+    count(Batch, .data[[col]]) %>%
+    pivot_wider(names_from = all_of(col), values_from = n, values_fill = 0)
+  print(as.data.frame(tbl))
+  cat("\n")
+}
+```
+
+---
+
+# Export
+
+## Step 1 — Save Draft for Manual Review
+
+```{r export-draft}
+write_xlsx(df, PATH_OUT_CHECK)
+cat("Draft saved to:", PATH_OUT_CHECK, "\n")
+cat("→ Open, review partition numbers, adjust if needed, then proceed to Step 2.\n")
+```
+
+## Step 2 — Annotate All Samples and Save Final Manifest
+
+```{r export-final}
+# Re-import curated draft (unchanged here; edit partition column in Excel if needed)
+df_curated <- read_xlsx(PATH_OUT_CHECK) %>%
+  select(all_of(c(PATIENT_ID_COL, "partition", "batching_column")))
+
+# Propagate patient-level batch numbers down to every sample row
+export <- all_samples %>%
+  left_join(df_curated, by = PATIENT_ID_COL) %>%
+  rename(library_batch = partition,
+         batch_col     = batching_column) %>%
+  select(all_of(c(PATIENT_ID_COL, SAMPLE_ID_COL, "library_batch", "batch_col")))
+
+write_xlsx(export, PATH_OUT_FINAL)
+cat("Final manifest saved:", PATH_OUT_FINAL,
+    "\nRows:", nrow(export), "| Batches:", n_distinct(export$library_batch), "\n\n")
+
+export %>% arrange(library_batch, .data[[PATIENT_ID_COL]]) %>% head(15)
+```
+
+---
+
+# Part 2 — Understanding `set.seed()`
+
+## The core problem
+
+R's random functions — `sample()`, `runif()`, `rnorm()`, and others — produce
+different output every time they run. That is useful for one-off exploration,
+but fatal for batch assignment: if two lab members re-run the same script and
+get different layouts, the study is no longer reproducible and the batch
+assignments cannot be reported in a manuscript.
+
+`set.seed()` solves this by resetting R's random number generator to a
+**known starting point**, making every downstream draw deterministic and
+identical across runs.
+
+```{r seed-demo-without}
+# Without a seed — a different 5-number draw on every run
+sample(1:20, 5)
+sample(1:20, 5)
+```
+
+```{r seed-demo-with}
+# With a seed — identical output every time, on any machine
+set.seed(42); sample(1:20, 5)
+set.seed(42); sample(1:20, 5)
+```
+
+## How it works under the hood
+
+R uses a **pseudo-random number generator** (default algorithm: Mersenne
+Twister). It is not truly random — it is a deterministic mathematical function
+that produces a sequence of numbers indistinguishable from random. The entire
+sequence is determined by a single integer: the **seed**.
+
+```
+set.seed(330)
+     │
+     ▼
+ internal state S₀  ──►  draw₁  ──►  S₁  ──►  draw₂  ──►  S₂  ──►  …
+```
+
+Every call to `sample()`, `runif()`, etc. reads the next value(s) from the
+sequence and advances the internal state. Because the function is
+deterministic, the same seed always produces the same sequence — as long as
+no extra random calls are inserted upstream.
+
+## The three rules for reliable seeds
+
+**Rule 1 — Set the seed once, before the first random call.**
+Any random operation before `set.seed()` — even one hidden inside a `dplyr`
+function — shifts the state, making everything that follows different from what
+you expect. In this script, `set.seed(SEED)` is the last line of the config
+chunk, before any data is touched.
+
+**Rule 2 — Record the seed and the R version together.**
+R ≥ 3.6.0 changed the default sampling algorithm (`"Rounding"` →
+`"Rejection"`). Seed 330 in R 3.5 produces a *different* sequence than seed
+330 in R 4.x. The `sessionInfo()` at the bottom of this document captures
+both; include it in supplementary methods for any publication.
+
+**Rule 3 — Don't insert random calls between the seed and the algorithm.**
+Each additional `sample()` call consumes values from the stream and shifts all
+downstream draws. If you add a new step between the seed and the batching loop,
+re-run the entire script from the top before trusting the output.
+
+## What `set.seed()` does *not* guarantee
+
+`set.seed()` makes your **code** reproducible. It does not make your **design**
+correct. You still need to inspect the QC balance plots, choose covariates that
+reflect real confounders, and document your seed and rationale in a lab
+CHANGELOG. A wrong-but-reproducible batch assignment is still wrong.
+
+## Quick reference
+
+```r
+# Recommended pattern
+SEED <- 330          # named variable — never a bare magic number in the code
+set.seed(SEED)       # immediately before the first randomised operation
+
+# Capture the environment after analysis
+sessionInfo()        # R version, OS, every loaded package version
+```
+
+---
+
+# Session Info
+
+```{r session-info}
+sessionInfo()
+```
